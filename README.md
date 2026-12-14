@@ -1,0 +1,187 @@
+# Prism Infra Report Script
+
+`prism-infra-report.sh` keeps a server's entry in **Connect Tel Hub → Infra** up to date (`docs/connecttel-hub-infra.md`).
+It runs on the server every hour and at boot, collects what the server knows about itself and posts it to Prism with that server's own key.
+It needs only `sh` and `curl`, and runs on RHEL, Rocky, Mitel Standard Linux, Ubuntu, Debian and Amazon Linux.
+
+## What It Sends
+
+- Hostname, IPv4 addresses (not loopback), the OS name and version, the kernel, and when the server last started (UTC).
+- The OS's end of life, when `/etc/os-release` has `SUPPORT_END` (Rocky Linux 8 and Amazon Linux 2023 do).
+- The versions of OpenSSH, OpenSSL, Java (named OpenJDK when `java -version` says so), Apache Tomcat, Apache httpd and Mitel Standard Linux when they're there.
+- On a Mitel server, one row per Mitel product: **MiCollab (MAS)** from the `mitel-masmgt` packages and **MiCollab Web Client** from `mitel-micollab-webclient`.
+  A product's packages share one version, so it's reported once, with the packages named in its note.
+  This happens only when `EXTRA_RPM_PATTERNS` isn't set; more products go in the list near the end of the script.
+- Any packages whose names match `EXTRA_RPM_PATTERNS` (rpm, or dpkg on Debian and Ubuntu), one row each, instead.
+- The SSH name in `PRISM_INFRA_SSH_HOST`, if you set one.
+
+Each component has a short note saying where its version came from, for example `uname -r reports 4.18.0-553.el8_10.x86_64`, `ssh -V reports OpenSSH_8.0p1, OpenSSL 1.1.1k FIPS 25 Mar 2021; rpm openssh-clients-8.0p1-24.el8` or `e-smith-release says Mitel Networks server 12.2.5.0`.
+A note names a command's output or a package, never a path.
+At most 200 components are sent.
+
+It never sends passwords, keys, tokens, users, paths, files or logs.
+Prism refuses a whole report that has a field named like a secret (password, key, token, secret, credential, private) or a private key block in it.
+See exactly what would be sent with `--print`, which sends nothing and needs no settings.
+
+## Users And Access (Off Until You Turn It On)
+
+From 1.2.0 the script can also send a second, separate report: the server's local accounts, their groups, who has sudo, the SSH settings that matter, recent logins and failed-login counts (`docs/connecttel-hub-infra.md` → Users And Access).
+It's off: with `ACCESS_ENABLED` unset the script sends exactly what 1.1.0 sent and runs none of it.
+To turn it on, add `ACCESS_ENABLED=1` to `/etc/prism-infra.conf`, and run the script as root (it needs `/etc/shadow`, `sudo -l -U`, `sshd -T`, people's `authorized_keys` and `/var/log/btmp`; as another user those parts are left out, never guessed).
+Update Prism before turning it on: an older Prism answers 404 and the script says so.
+
+- **It sends**: from `sshd -T`, whether root can sign in, whether password logins and empty passwords are allowed, whether key logins are on, and the port; each account from `UID_MIN` to 59999 and with UID 0 (at most 200): its name, UID, login shell or not, groups, whether its password is locked, empty or expired, when it last changed, its last login, its sudo level (none, some, all) and whether sudo asks for the password, and how many lines its `authorized_keys` files have; who's in `wheel`, `sudo` and `admin`; other UID 0 accounts; how many accounts have an empty password; whether SSSD or nslcd runs; the newest 50 logins of the last 30 days (account, time in UTC, SSH or console); and how many logins failed in the last 24 hours, against real accounts and against names that aren't.
+- **It never sends** a password or its hash, a key or its comment, a sudo command, a log line, any address, a shell's path, a home folder, or a name typed at a failed login (often a password typed in the wrong box): that's only counted.
+- Only a key file the account owns (or root's, readable by anyone) is counted; a symlink or any other file makes that account's count unknown.
+- `ACCESS_IGNORE_USERS="backup svc-monitor"` leaves those accounts out of the list and the logins (an extra UID 0 account is still named).
+- `--print-access` prints only this report, whether or not it's on, and sends nothing; with it on, `--print` prints it on a second line.
+- It goes to `<report address>access` after the facts, with the same key, its own 100 KB limit and its own one-a-minute rule, so it can never stop the facts report.
+- Each step is time-limited where `timeout` exists, runs in the C locale and UTC, and is left out if it fails; after two minutes it stops asking about the remaining accounts' sudo and keys.
+- `sudo -l -U` writes one line per account to the server's own auth log each run.
+- Mitel Standard Linux hasn't been tried with it: the SSH settings come from `sshd -T`, never e-smith's own settings.
+
+## Install
+
+You need the server's ID in Prism and a key for it: **Connect Tel Hub → Infra → the server → New Key**.
+The key is shown once; Prism keeps only its hash.
+Prism also shows the report address for the settings file below.
+
+### 1. Get The Script
+
+The script is published, by a workflow, to a separate public repository whenever it changes on `main` (`.github/workflows/infra-agent-publish.yml`).
+That repository holds only `prism-infra-report.sh` and its checksum, `prism-infra-report.sh.sha256`.
+Always fetch a **pinned** address, a commit or a tag, never a branch, and check the checksum before you install.
+The run that published the version prints its pinned address and checksum in its summary (Actions → Publish Infra Script).
+
+```sh
+wget -O /tmp/prism-infra-report.sh 'https://raw.githubusercontent.com/<owner>/<repo>/<commit>/prism-infra-report.sh'
+echo '<sha256 from the run summary>  /tmp/prism-infra-report.sh' | sha256sum -c - \
+  && sudo install -m 755 /tmp/prism-infra-report.sh /usr/local/sbin/prism-infra-report
+```
+
+Never pipe it into a shell (`wget … | sh`) and never use a branch address: the file behind a branch can change under you, a commit's can't.
+To update a server later, run the same two commands with the newer commit and checksum, then `--print` to check.
+Or copy the file from a checkout with `scp`, which needs nothing public.
+
+### 2. Write Its Settings
+
+Readable only by root; the file is read as text, never run, and the script warns if anyone else can read it.
+
+```sh
+sudo sh -c 'umask 077; cat > /etc/prism-infra.conf' <<'EOF'
+PRISM_INFRA_URL=https://<report address from Prism>.lambda-url.ap-southeast-2.on.aws/
+PRISM_INFRA_KEY=ivk_<the key Prism showed once>
+# PRISM_INFRA_SSH_HOST=server.example.net
+# EXTRA_RPM_PATTERNS=mitel-*
+# ACCESS_ENABLED=1                  (Users And Access; off unless set to 1)
+# ACCESS_IGNORE_USERS=backup
+EOF
+sudo chmod 600 /etc/prism-infra.conf
+```
+
+### 3. Check It
+
+The server should show as **Fresh** in Prism straight away.
+
+```sh
+sudo /usr/local/sbin/prism-infra-report --print   # what it would send
+sudo /usr/local/sbin/prism-infra-report && echo sent
+```
+
+### 4. Run It Every Hour And At Boot
+
+With cron (pick your own minute past the hour, so servers don't all report at once):
+
+```sh
+sudo tee /etc/cron.d/prism-infra >/dev/null <<'EOF'
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+17 * * * * root /usr/local/sbin/prism-infra-report
+@reboot root sleep 120 && /usr/local/sbin/prism-infra-report
+EOF
+sudo chmod 644 /etc/cron.d/prism-infra
+```
+
+`17 * * * *` runs at 17 minutes past every hour.
+Give each server its own minute (17, 22, 41 and so on).
+Prism accepts one report a minute per server, so an hourly run is well inside the limit.
+The paid vulnerability check doesn't run on every report: it runs when a server's software changes (at most once every 12 hours per server) and on the weekly sweep.
+
+Or with a systemd timer instead of cron:
+
+```ini
+# /etc/systemd/system/prism-infra.service
+[Unit]
+Description=Report this server to OneView Prism
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/prism-infra-report
+```
+
+```ini
+# /etc/systemd/system/prism-infra.timer
+[Unit]
+Description=Report this server to OneView Prism every hour and after boot
+
+[Timer]
+OnBootSec=2min
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+sudo systemctl daemon-reload && sudo systemctl enable --now prism-infra.timer
+```
+
+### Other Set-Ups
+
+It can run as an ordinary user too, with its own settings file (`--config FILE`, chmod 600, owned by that user).
+Behind a proxy, set `https_proxy` for it (in the cron file, or `Environment=` in the service).
+It needs outbound HTTPS (443) to `*.lambda-url.ap-southeast-2.on.aws`.
+
+## Replacing The Key
+
+Press **New Key** on the server in Prism, put the new key in `PRISM_INFRA_KEY` in `/etc/prism-infra.conf`, and run the script once.
+The old key stops working the moment the new one is made, so do both together.
+Replace a key whenever someone who had it leaves, or if it may have been seen.
+
+## Retiring A Server
+
+**Retire** in Prism keeps the server's record and stops its key at once.
+On the server, remove `/etc/cron.d/prism-infra` (or disable the timer), `/etc/prism-infra.conf` and `/usr/local/sbin/prism-infra-report`.
+**Restore** brings the record back; it needs a new key.
+
+## When It Fails
+
+It's quiet when it works, and otherwise prints one line to stderr and exits non-zero (cron emails it to root).
+
+- `Prism refused the key (401)`: the key was replaced or the server retired; get a new key.
+- `Prism answered 400: …`: the report broke a rule, and the reason follows (an unexpected field, a value too long); run `--print` to see the report.
+- `Prism answered 413`: the report is over 100 KB; narrow `EXTRA_RPM_PATTERNS`.
+- `Prism is busy (429)`: AWS turned the request away; the next run sends it again.
+- `couldn't reach Prism`: no outbound HTTPS, or a proxy is needed.
+- `… Users And Access …`: only with `ACCESS_ENABLED=1`; the facts were still sent.
+  A `404` means Prism hasn't been updated for it yet; a `400` gives the reason (run `--print-access`); over 100 KB, leave accounts out with `ACCESS_IGNORE_USERS`.
+
+It tries three times, 5 seconds apart, when Prism can't be reached or answers with a server error, and never resends a report Prism refused.
+
+A second report within a minute (a restart close to the hourly run) is skipped by Prism and isn't an error.
+
+## Versions
+
+- **1.2.0** (12 Dec 2026): Users And Access, off unless `ACCESS_ENABLED=1` (above), and `--print-access`.
+  With it off, the facts report is exactly 1.1.0's apart from `scriptVersion`, and nothing new runs, so it can go on any server before Prism is updated.
+  Checked on macOS (sh and dash), and as root in Rocky Linux 8, Ubuntu 24.04 (dash, mawk) and Amazon Linux 2023 containers with real accounts, `/etc/shadow`, `sudo`, `sshd -T` and `wtmp` and `btmp` records; not on Mitel Standard Linux.
+- **1.1.0** (12 Dec 2026): a note on every component saying where its version came from (never a path), the OS's end of life from `SUPPORT_END`, OpenJDK named as such, Tomcat as Apache Tomcat, Apache httpd, and one row per Mitel product when `EXTRA_RPM_PATTERNS` isn't set.
+  It needs Prism's report check from 12 Dec 2026 (it sends `eol`), so update Prism before the servers.
+  The renamed and new components make each server's first 1.1.0 report count as changed software, so each starts one vulnerability check.
+- **1.0.0** (11 Dec 2026): the first version.
+
+`PRISM_INFRA_ETC` (environment only) reads `os-release`, the release files, and for Users And Access `passwd`, `shadow`, `group` and `login.defs`, from another folder than `/etc`; `PRISM_INFRA_LOG` reads `btmp`, `wtmp`, `secure` and `auth.log` from another folder than `/var/log`.
+Both are for the script's own tests.
