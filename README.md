@@ -3,6 +3,7 @@
 `prism-infra-report.sh` keeps a server's entry in **Connect Tel Hub → Infra** up to date (`docs/connecttel-hub-infra.md`).
 It runs on the server every hour and at boot, collects what the server knows about itself and posts it to Prism with that server's own key.
 It needs only `sh` and `curl`, and runs on RHEL, Rocky, Mitel Standard Linux, Ubuntu, Debian and Amazon Linux.
+For Windows Server, see Windows Server below.
 
 ## What It Sends
 
@@ -144,6 +145,102 @@ sudo systemctl daemon-reload && sudo systemctl enable --now prism-infra.timer
 It can run as an ordinary user too, with its own settings file (`--config FILE`, chmod 600, owned by that user).
 Behind a proxy, set `https_proxy` for it (in the cron file, or `Environment=` in the service).
 It needs outbound HTTPS (443) to `*.lambda-url.ap-southeast-2.on.aws`.
+
+## Windows Server
+
+`prism-infra-report.ps1` is the Windows twin of the script above: the same report, to the same address, with the same key.
+It needs only Windows PowerShell 5.1, which comes with Windows Server 2016 and later, and nothing installed.
+It was tried on Windows Server 2019 Standard (PowerShell 5.1), as an ordinary account without administrator rights, because it only reads.
+`prism-infra-report.bat` is a three-line launcher that runs it with PowerShell; Task Scheduler runs the launcher.
+
+### What The Windows Script Sends
+
+- Hostname (the full DNS name when it has one), IPv4 addresses (not loopback or link-local), the OS name and version, the NT build with its update number (as the kernel), and when the server last started (UTC).
+- Windows Server's own end of support, from Microsoft's lifecycle dates (2016: 12 Jan 2027, 2019: 9 Jan 2029, 2022: 14 Oct 2031, 2025: 10 Oct 2034).
+- The versions of OpenSSH, OpenSSL, Java (named OpenJDK when `java -version` says so), IIS and Microsoft SQL Server (the instance's patch level from the registry; the instance's name is never sent) when they're there.
+- Installed programs whose names match `EXTRA_SOFTWARE_PATTERNS` (default `Mitel*`), one row each, and Apache Tomcat.
+  The rest of the installed programs list is never sent.
+- The SSH name in `PRISM_INFRA_SSH_HOST`, if you set one.
+- Each component has a short note saying where its version came from, never a path.
+  It never sends passwords, keys, tokens, users, paths, files or logs, and Prism refuses a whole report that has any.
+- Users And Access isn't in the Windows script yet.
+
+### 1. Get The Script
+
+Make the folder and copy `prism-infra-report.ps1` and `prism-infra-report.bat` into it (from a checkout, a file share or `scp`; the public repository carries only the Linux script until the publish workflow is extended for Windows).
+Windows marks a file that came from the internet or a share; clear that mark so the script runs without a prompt.
+
+```powershell
+New-Item -ItemType Directory -Force C:\ProgramData\PrismInfra | Out-Null
+Copy-Item .\prism-infra-report.ps1, .\prism-infra-report.bat C:\ProgramData\PrismInfra\
+Unblock-File C:\ProgramData\PrismInfra\prism-infra-report.*
+Get-FileHash C:\ProgramData\PrismInfra\prism-infra-report.ps1 -Algorithm SHA256
+```
+
+Compare the hash with the one from the person who gave you the file before you go on.
+
+### 2. Write Its Settings
+
+Run these in PowerShell as Administrator.
+The folder is locked to SYSTEM and Administrators first, so the settings file made in it can't be read by other users (`*S-1-5-18` is SYSTEM and `*S-1-5-32-544` is Administrators, whatever language Windows is in).
+The file is read as text, never run, and the script warns if other users can read it.
+
+```powershell
+icacls C:\ProgramData\PrismInfra /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+@'
+PRISM_INFRA_URL=https://<report address from Prism>.lambda-url.ap-southeast-2.on.aws/
+PRISM_INFRA_KEY=ivk_<the key Prism showed once>
+# PRISM_INFRA_SSH_HOST=server.example.net
+# EXTRA_SOFTWARE_PATTERNS=Mitel* Veeam*
+'@ | Set-Content -Path C:\ProgramData\PrismInfra\prism-infra.conf -Encoding ASCII
+```
+
+### 3. Check It
+
+Nothing here changes the server.
+`-Print` shows the report and sends nothing; it needs no settings.
+
+```powershell
+C:\ProgramData\PrismInfra\prism-infra-report.bat -Print
+C:\ProgramData\PrismInfra\prism-infra-report.bat; "exit code: $LASTEXITCODE"
+```
+
+The second command is quiet when it works and prints `exit code: 0`; the server should show as **Fresh** in Prism straight away.
+
+### 4. Run It Every Hour And At Boot
+
+Task Scheduler is the Windows cron: built in, runs as SYSTEM with nobody signed in, and keeps a history.
+Run these as Administrator, using your own minute instead of 17 so servers don't all report at once.
+
+```powershell
+schtasks /Create /F /TN "Prism Infra Report" /SC HOURLY /ST 00:17 /RU SYSTEM /RL HIGHEST /TR C:\ProgramData\PrismInfra\prism-infra-report.bat
+schtasks /Create /F /TN "Prism Infra Report (Boot)" /SC ONSTART /DELAY 0002:00 /RU SYSTEM /RL HIGHEST /TR C:\ProgramData\PrismInfra\prism-infra-report.bat
+```
+
+Test the task itself, which runs it as SYSTEM, the way it will run for real:
+
+```powershell
+schtasks /Run /TN "Prism Infra Report"
+Start-Sleep 10
+schtasks /Query /TN "Prism Infra Report" /V /FO LIST | Select-String "Last Run Time|Last Result"
+```
+
+`Last Result: 0` means it worked.
+Any other number means it didn't: run the `.bat` by hand (step 3) to see the one-line reason.
+Prism accepts one report a minute per server, so the hourly run and a restart close together are fine.
+
+### Updating, Replacing The Key, Retiring
+
+- **Update:** copy the new `.ps1` and `.bat` over the old ones, run `Unblock-File` and `-Print`, and the next scheduled run uses it.
+- **Replace the key:** press **New Key** in Prism, put it in `PRISM_INFRA_KEY` in `C:\ProgramData\PrismInfra\prism-infra.conf` and run the `.bat` once; the old key stops the moment the new one is made.
+- **Retire:** `schtasks /Delete /F /TN "Prism Infra Report"`, the same for `"Prism Infra Report (Boot)"`, then delete `C:\ProgramData\PrismInfra`.
+  **Retire** in Prism stops the key at once.
+
+### When The Windows Script Fails
+
+It prints one line to stderr and exits with 1 (Task Scheduler shows that as the last result); the lines are the ones in When It Fails below.
+It needs outbound HTTPS (443) to `*.lambda-url.ap-southeast-2.on.aws`, and uses TLS 1.2.
+A proxy hasn't been tried with it.
 
 ## Replacing The Key
 
