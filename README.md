@@ -167,17 +167,23 @@ It was tried on Windows Server 2019 Standard (PowerShell 5.1), as an ordinary ac
 
 ### 1. Get The Script
 
-Make the folder and copy `prism-infra-report.ps1` and `prism-infra-report.bat` into it (from a checkout, a file share or `scp`; the public repository carries only the Linux script until the publish workflow is extended for Windows).
-Windows marks a file that came from the internet or a share; clear that mark so the script runs without a prompt.
+The Windows files are published with the Linux script, to the same public repository, each with a checksum file (the run's summary in Actions → Publish Infra Script prints their pinned addresses and checksums).
+Fetch a **pinned** address (a commit or a tag, never a branch) and check each file's checksum before you use it.
+Run this in PowerShell as Administrator, with the address and checksums from the run summary.
 
 ```powershell
-New-Item -ItemType Directory -Force C:\ProgramData\PrismInfra | Out-Null
-Copy-Item .\prism-infra-report.ps1, .\prism-infra-report.bat C:\ProgramData\PrismInfra\
-Unblock-File C:\ProgramData\PrismInfra\prism-infra-report.*
-Get-FileHash C:\ProgramData\PrismInfra\prism-infra-report.ps1 -Algorithm SHA256
+$dir = 'C:\ProgramData\PrismInfra'
+New-Item -ItemType Directory -Force $dir | Out-Null
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$base = 'https://raw.githubusercontent.com/<owner>/<repo>/<commit>'
+foreach ($f in 'prism-infra-report.ps1', 'prism-infra-report.bat') { Invoke-WebRequest -UseBasicParsing "$base/$f" -OutFile "$dir\$f" }
+Get-FileHash "$dir\prism-infra-report.ps1", "$dir\prism-infra-report.bat" -Algorithm SHA256 | Format-Table Hash, Path
 ```
 
-Compare the hash with the one from the person who gave you the file before you go on.
+Compare each hash with the run summary's `ps1 sha256` and `bat sha256` (case doesn't matter) and stop if either differs.
+A file fetched with `Invoke-WebRequest` isn't marked as downloaded, so it runs without a prompt; if you copied it from a share instead, run `Unblock-File` on both first.
+Or copy the two files from a checkout with `scp` or a share, which needs nothing public.
+To update a server later, run the same commands with the newer commit and checksums, then `-Print` to check.
 
 ### 2. Write Its Settings
 
@@ -231,7 +237,7 @@ Prism accepts one report a minute per server, so the hourly run and a restart cl
 
 ### Updating, Replacing The Key, Retiring
 
-- **Update:** copy the new `.ps1` and `.bat` over the old ones, run `Unblock-File` and `-Print`, and the next scheduled run uses it.
+- **Update:** fetch the new pinned `.ps1` and `.bat` over the old ones (step 1), check their hashes and run `-Print`; the next scheduled run uses them.
 - **Replace the key:** press **New Key** in Prism, put it in `PRISM_INFRA_KEY` in `C:\ProgramData\PrismInfra\prism-infra.conf` and run the `.bat` once; the old key stops the moment the new one is made.
 - **Retire:** `schtasks /Delete /F /TN "Prism Infra Report"`, the same for `"Prism Infra Report (Boot)"`, then delete `C:\ProgramData\PrismInfra`.
   **Retire** in Prism stops the key at once.
