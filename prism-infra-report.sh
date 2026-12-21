@@ -10,6 +10,14 @@
 # from (the command or package). It never sends passwords, keys, tokens, users, paths, files or logs, and Prism refuses a
 # report that tries.
 #
+# Posture (2.0.0): after the facts and before Users And Access, a report to <address>posture when Prism's answer to the
+# facts says one is due (about once a day) or with --posture: every installed package, the running and installed kernels,
+# whether a reboot is needed, the updates the package manager's own cache already lists, the enabled repositories' names,
+# every Java runtime (its folder and owning package), what listens, each TLS port's certificate and protocols, and the
+# hygiene facts (SSH root and password logins, fail2ban, time sync, free disk, the newest backup when BACKUP_GLOB is set).
+# Read-only: dnf and yum only ever with -C (their own cache), so no repository is contacted and nothing is installed,
+# updated or refreshed. UID 0 and wheel account names only with ACCESS_ENABLED=1.
+#
 # Users And Access (1.2.0), only with ACCESS_ENABLED=1: after the facts, a second report to <address>access with local
 # accounts, their groups, sudo (none, some or all commands; never the commands), the SSH settings that matter, recent
 # logins (account, time, ssh or console) and failed-login counts. Never a password hash, key, command, log line, address
@@ -23,17 +31,24 @@
 #                          else dpkg). Unset on a Mitel server, it reports one row per Mitel product instead.
 #   ACCESS_ENABLED         optional: 1 sends Users And Access too (run as root for sudo, shadow, keys and failed logins)
 #   ACCESS_IGNORE_USERS    optional: account names to leave out of Users And Access, e.g. "backup svc-monitor"
+#   POSTURE_ENABLED        optional: 0 never sends the posture report (it's on otherwise)
+#   BACKUP_GLOB            optional: where this server's backups are, e.g. "/var/backups/*.tgz"; the newest match's time
+#                          (never its name) goes in the posture report
 #
-# Usage: prism-infra-report.sh [--print] [--print-access] [--config FILE]
+# Usage: prism-infra-report.sh [--print] [--print-access] [--print-posture] [--posture] [--config FILE]
 #   --print          print the report (JSON) instead of sending it, and Users And Access on a second line when
 #                    ACCESS_ENABLED=1; needs no settings and sends nothing
 #   --print-access   print only what Users And Access would send, whatever ACCESS_ENABLED says; sends nothing
+#   --print-posture  print only what the posture report would send; needs no settings and sends nothing
+#   --posture        send the posture report on this run, whether or not Prism says it's due
 # Quiet when it works; a message on stderr and a non-zero exit when it doesn't.
 
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="2.0.0"
 CONF="/etc/prism-infra.conf"
 PRINT=0
 PRINT_ACCESS=0
+PRINT_POSTURE=0
+POSTURE_NOW=0
 MAX_COMPONENTS=200
 TAB=$(printf '\t')
 # Where os-release and the release files are read from: /etc, except in the script's own tests.
@@ -48,9 +63,11 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --print) PRINT=1 ;;
     --print-access) PRINT_ACCESS=1 ;;
+    --print-posture) PRINT_POSTURE=1 ;;
+    --posture) POSTURE_NOW=1 ;;
     --config) shift; CONF="$1" ;;
     --version) echo "$SCRIPT_VERSION"; exit 0 ;;
-    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
     *) echo "prism-infra-report: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -521,6 +538,497 @@ if [ "$PRINT_ACCESS" = 1 ]; then
   exit $?
 fi
 
+# ------------------------------------------------------------------ posture (2.0.0)
+#
+# Strictly read-only (docs/connecttel-hub-infra.md → Patch And Security; the shape is amplify/shared/infra-posture.ts):
+# dnf and yum only ever run with -C (their own cache, so no repository is contacted), nothing is installed, updated or
+# refreshed, and the only address it talks to is Prism's. Each step is quiet when it fails (its field null, never
+# guessed), time-limited where `timeout` exists, in the C locale and UTC; after POSTURE_SECONDS the steps not yet
+# started (Java, then TLS) are left out.
+
+POSTURE_SECONDS=240
+TLS_SECONDS=90
+MAX_PACKAGES=6000
+MAX_KERNELS=20
+MAX_AVAILABLE=2000
+MAX_LISTENERS=400
+MAX_TLS=40
+MAX_JAVA=40
+MAX_DISKS=40
+MAX_ACCOUNTS=50
+# Where the package cache and Java runtimes are looked for: /, except in the script's own tests.
+ROOTFS="${PRISM_INFRA_ROOT:-}"
+
+posture_on() { [ "$(setting POSTURE_ENABLED)" != 0 ]; }
+
+# A file's modification time (seconds since 1970), or nothing.
+mtime() {
+  _m=$(stat -c %Y "$1" 2>/dev/null) || _m=$(stat -f %m "$1" 2>/dev/null)
+  case "$_m" in ''|*[!0-9]*) ;; *) printf '%s' "$_m" ;; esac
+}
+
+# js(s, max): s cut to max characters as a JSON string (control characters are taken out before awk sees the text).
+AWK_JSON='
+function esc(s, c, r,   o, i) { o = ""; while ((i = index(s, c)) > 0) { o = o substr(s, 1, i - 1) r; s = substr(s, i + 1) } return o s }
+function js(s, max) { if (max && length(s) > max) s = substr(s, 1, max); return "\"" esc(esc(s, "\\", "\\\\"), "\"", "\\\"") "\"" }
+'
+
+# Lines on stdin as a JSON array of strings (at most $1, each at most $2 characters).
+json_lines() {
+  tr -d '\000-\010\013-\037\177' | awk -v max="$1" -v len="${2:-200}" "$AWK_JSON"'
+    $0 != "" && n < max { o = o (n++ ? "," : "") js($0, len) }
+    END { print "[" o "]" }'
+}
+
+# Tab-separated package rows (name, epoch, version, release, arch, installtime) as a JSON array of arrays.
+AWK_PKGS='
+NF < 6 || $1 == "" || $1 == "gpg-pubkey" || n >= max { next }
+{
+  e = ($2 == "(none)") ? "" : $2; a = ($5 == "(none)") ? "" : $5; t = ($6 ~ /^[0-9]+$/) ? $6 + 0 : 0
+  printf "%s[%s,%s,%s,%s,%s,%.0f]", (n++ ? "," : ""), js($1, 200), js(e, 10), js($3, 120), js($4, 120), js(a, 20), t
+}
+'
+
+# Repository IDs that are on (enabled unless a section says enabled=0), from .repo files and yum.conf / dnf.conf.
+AWK_REPOS='
+function flush() { if (id != "" && tolower(id) != "main" && on && id ~ /^[A-Za-z0-9_.:-]+$/ && !(id in seen) && n < 200) { seen[id] = 1; ids[++n] = id } id = "" }
+FNR == 1 { flush() }
+/^[ \t]*\[.*\][ \t]*$/ { flush(); id = $0; sub(/^[ \t]*\[[ \t]*/, "", id); sub(/[ \t]*\][ \t]*$/, "", id); on = 1; next }
+id != "" {
+  l = tolower($0); gsub(/[ \t]/, "", l)
+  if (l ~ /^enabled=(0|false|no|off)$/) on = 0
+  else if (l ~ /^enabled=(1|true|yes|on)$/) on = 1
+}
+END { flush(); o = ""; for (k = 1; k <= n; k++) o = o (k > 1 ? "," : "") "\"" ids[k] "\""; print "[" o "]" }
+'
+
+# dnf/yum check-update (cache only) as [name, epoch:version-release, repo] rows; a name too long for its column wraps.
+AWK_UPDATES='
+/^(Obsoleting|Security:)/ { stop = 1 }
+stop { next }
+NF == 1 && $1 ~ /[.]/ { held = $1; next }
+NF == 2 && held != "" { $0 = held " " $0 }
+{ held = "" }
+NF == 3 && $1 ~ /[.]/ && $2 ~ /^[0-9]/ && n < max {
+  name = $1; sub(/[.][^.]*$/, "", name)
+  printf "%s[%s,%s,%s]", (n++ ? "," : ""), js(name, 200), js($2, 120), js($3, 100)
+}
+'
+
+# ss -tulpn as listeners (JSON on stdout) and, in tcpfile, the TCP ones for the TLS check: protocol, port, address
+# (brackets and %interface dropped; * is every address), process name.
+AWK_SS='
+$1 != "tcp" && $1 != "udp" { next }
+{
+  p = $5; sub(/.*:/, "", p)
+  a = substr($5, 1, length($5) - length(p) - 1)
+  if (p !~ /^[0-9]+$/ || p + 0 < 1 || p + 0 > 65535) next
+  sub(/^\[/, "", a); sub(/\]$/, "", a); sub(/%.*/, "", a)
+  if (a == "*" || a == "") a = "0.0.0.0"
+  proc = ""
+  if (match($0, /users:\(\("[^"]*"/)) proc = substr($0, RSTART + 9, RLENGTH - 10)
+  gsub(/[^A-Za-z0-9._+@:-]/, "", proc)
+  k = $1 "|" p "|" a
+  if ((k in seen) || n >= max) next
+  seen[k] = 1
+  printf "%s{\"proto\":\"%s\",\"port\":%d,\"bind\":%s,\"process\":%s}", (n++ ? "," : ""), $1, p, js(a, 64), js(proc, 64)
+  if ($1 == "tcp") print p "\t" a "\t" proc > tcpfile
+}
+'
+
+# trusted FILE…: each one there belongs to root (or to whoever runs this) and nobody else can write it, so running a
+# program found on disk can't give anyone else a way in.
+trusted() {
+  for _t in "$@"; do
+    [ -e "$_t" ] || continue
+    ls -lnd "$_t" 2>/dev/null | awk -v me="$P_UID" 'NR == 1 { ok = ($3 == "0" || $3 == me) && substr($1, 6, 1) != "w" && substr($1, 9, 1) != "w" } END { exit ok ? 0 : 1 }' || return 1
+  done
+  return 0
+}
+
+# java_info ROOT JAVA: "version<TAB>vendor", from the runtime's release file, else java -version when it's safe to run.
+java_info() {
+  _jv=""
+  _jn=""
+  if [ -r "$1/release" ]; then
+    _jv=$(sed -n 's/^JAVA_VERSION="\([^"]*\)".*/\1/p' "$1/release" | head -n 1)
+    _jn=$(sed -n 's/^IMPLEMENTOR="\([^"]*\)".*/\1/p' "$1/release" | head -n 1)
+  fi
+  if [ -z "$_jv" ] && trusted "$2" "${2%/java}" "$1" "$1/lib"; then
+    tm 10 "$2" -version < /dev/null > "$P/jver" 2>&1
+    _jv=$(sed -n '1s/^[^"]*"\([^"]*\)".*/\1/p' "$P/jver")
+    if [ -z "$_jn" ]; then
+      _jn=$(head -n 3 "$P/jver" | awk '
+        /Temurin/ { v = "Eclipse Adoptium" } /AdoptOpenJDK/ { v = "AdoptOpenJDK" } /Zulu/ { v = "Azul Zulu" }
+        /Corretto/ { v = "Amazon Corretto" } /Red.Hat/ { v = "Red Hat" } /IBM/ { v = "IBM" }
+        NR == 1 && /^openjdk/ { d = "OpenJDK" } NR == 1 && /^java version/ { d = "Oracle" }
+        END { print (v != "" ? v : d) }')
+    fi
+  fi
+  printf '%s\t%s' "$_jv" "$_jn"
+}
+
+# tls_try ADDRESS PORT [FLAG]: the protocol a handshake agreed on (nothing when none did), with the server's first
+# certificate in $P/cert.pem. The old protocols are tried without the system's crypto policy and at security level 0,
+# as Rocky's own policy refuses them before they're sent.
+tls_try() {
+  _ta="$1:$2"
+  _tf=${3:-}
+  rm -f "$P/tls.out" "$P/cert.pem"
+  case "$_tf" in
+    -tls1|-tls1_1) OPENSSL_CONF="$P/openssl.cnf" tm 4 openssl s_client -connect "$_ta" "$_tf" -cipher "$TLS_OLD" < /dev/null > "$P/tls.out" 2>&1 ;;
+    '') tm 4 openssl s_client -connect "$_ta" < /dev/null > "$P/tls.out" 2>&1 ;;
+    *) tm 4 openssl s_client -connect "$_ta" "$_tf" < /dev/null > "$P/tls.out" 2>&1 ;;
+  esac
+  awk -v cert="$P/cert.pem" '
+    /-----BEGIN CERTIFICATE-----/ && !got { inc = 1 }
+    inc { print > cert }
+    /-----END CERTIFICATE-----/ && inc { inc = 0; got = 1 }
+    /^New, / && $0 !~ /Cipher is \(NONE\)/ { ok = 1; n = $2; sub(/,$/, "", n) }
+    /^[ \t]*Protocol[ \t]*:/ { p = $0; sub(/^[ \t]*Protocol[ \t]*:[ \t]*/, "", p) }
+    /no protocols available/ { cant = 1 }
+    END {
+      # OpenSSL 1.1.1 and later name the protocol on the New line (a TLS 1.3 handshake often has no session block);
+      # 1.0 says TLSv1/SSLv3 there, so its session block says which.
+      if (n !~ /^TLSv1([.][0-3])?$/) n = p
+      if (cant) print "cant"; else if (ok && n ~ /^TLSv1([.][0-3])?$/) print n
+    }' "$P/tls.out"
+}
+
+# The TLS check (JSON array on stdout): each TCP port that answers a TLS handshake on this server itself, its
+# certificate and the protocol versions it accepts when asked for each. Ports of services that never speak TLS
+# straight away (SSH, PPTP, SMTP, DNS, databases) aren't knocked on, so their logs stay quiet.
+tls_check() {
+  : > "$P/openssl.cnf"
+  TLS_OLD="DEFAULT"
+  case "$(openssl version 2>/dev/null)" in
+    "OpenSSL 1.0"*|"OpenSSL 0"*|LibreSSL*) ;;
+    OpenSSL*) TLS_OLD="DEFAULT:@SECLEVEL=0" ;;
+  esac
+  _help=$(tm 5 openssl s_client -help < /dev/null 2>&1)
+  _tls_end=$(($(date +%s) + TLS_SECONDS))
+  [ "$_tls_end" -le "$P_END" ] || _tls_end=$P_END
+  awk -F "$TAB" -v skipp=" sshd pptpd rpcbind master sendmail exim mysqld mariadbd postgres postmaster named dnsmasq smbd nmbd cupsd systemd-resolve chronyd ntpd " -v skipn=" 21 22 23 25 53 111 139 445 1723 3306 5432 " '
+    index(skipp, " " $3 " ") || index(skipn, " " $1 " ") { skip[$1] = 1; next }
+    $2 ~ /^fe80:/ { next }
+    {
+      a = $2
+      if (a == "0.0.0.0" || a == "::") c = "127.0.0.1"; else if (a ~ /^::ffff:[0-9.]+$/) c = substr(a, 8); else if (a ~ /:/) c = "[" a "]"; else c = a
+      if (!($1 in at) || c == "127.0.0.1") at[$1] = c
+    }
+    END { for (p in at) if (!(p in skip)) print p "\t" at[p] }' "$P/tcp" 2>/dev/null | sort -n > "$P/tlsports"
+  _n=0
+  _out=""
+  while IFS="$TAB" read -r _port _addr; do
+    [ "$_n" -lt "$MAX_TLS" ] && [ "$(date +%s)" -lt "$_tls_end" ] || break
+    _first=$(tls_try "$_addr" "$_port")
+    case "$_first" in TLSv1*) ;; *) continue ;; esac
+    _subj=""
+    _iss=""
+    _end=""
+    if [ -s "$P/cert.pem" ]; then
+      tm 5 openssl x509 -noout -subject -issuer -enddate -nameopt RFC2253 -in "$P/cert.pem" < /dev/null > "$P/x509" 2>/dev/null
+      _subj=$(sed -n 's/^subject= *//p' "$P/x509" | head -n 1)
+      _iss=$(sed -n 's/^issuer= *//p' "$P/x509" | head -n 1)
+      _end=$(sed -n 's/^notAfter= *//p' "$P/x509" | head -n 1 | awk "$AWK_LIB"'
+        mon($1) && $2 ~ /^[0-9][0-9]?$/ && $3 ~ /^[0-2][0-9]:[0-5][0-9]:[0-6][0-9]$/ && $4 ~ /^[0-9][0-9][0-9][0-9]$/ { print iso(dfc($4 + 0, mon($1), $2 + 0) * 86400 + hms($3)) }')
+    fi
+    _protos=" $_first "
+    _cant=""
+    for _v in TLSv1:-tls1 TLSv1.1:-tls1_1 TLSv1.2:-tls1_2 TLSv1.3:-tls1_3; do
+      _name=${_v%%:*}
+      _flag=${_v#*:}
+      case "$_protos" in *" $_name "*) continue ;; esac
+      if ! printf '%s\n' "$_help" | grep -Eq "^[[:space:]]*$_flag([[:space:]]|$)"; then _cant="$_cant, $_name"; continue; fi
+      [ "$(date +%s)" -lt "$_tls_end" ] || { _cant="$_cant, $_name"; continue; }
+      _got=$(tls_try "$_addr" "$_port" "$_flag")
+      if [ "$_got" = "$_name" ]; then _protos="$_protos$_name "; elif [ "$_got" = cant ]; then _cant="$_cant, $_name"; fi
+    done
+    _list=""
+    for _name in TLSv1 TLSv1.1 TLSv1.2 TLSv1.3; do
+      case "$_protos" in *" $_name "*) _list="$_list${_list:+,}\"$_name\"" ;; esac
+    done
+    _self=false
+    [ -n "$_subj" ] && [ "$_subj" = "$_iss" ] && _self=true
+    _err=""
+    [ -n "$_cant" ] && _err="not tried (this server's openssl can't, or out of time): ${_cant#, }"
+    [ -n "$_subj" ] || _err="no certificate could be read${_err:+; $_err}"
+    _out="$_out${_out:+,}{\"port\":$_port,\"subject\":$(json_str "$_subj" 300),\"issuer\":$(json_str "$_iss" 300),\"notAfter\":\"$_end\",\"selfSigned\":$_self,\"protocols\":[$_list],\"error\":$(json_str "$_err" 200)}"
+    _n=$((_n + 1))
+  done < "$P/tlsports"
+  printf '[%s]' "$_out"
+}
+
+# Every Java runtime under the system's program folders (never /home or /root), once each: JSON array on stdout.
+java_check() {
+  {
+    for _d in "$ROOTFS/usr/lib/jvm:5" "$ROOTFS/usr/java:5" "$ROOTFS/opt:7" "$ROOTFS/usr/local:6"; do
+      [ -d "${_d%:*}" ] || continue
+      tm 30 find "${_d%:*}" -xdev -maxdepth "${_d##*:}" -type f -name java -path '*/bin/java' 2>/dev/null
+    done
+    # The java on PATH (often /usr/bin/java, a link into /usr/lib/jvm); not in the script's own tests.
+    [ -z "$ROOTFS" ] && command -v java 2>/dev/null
+  } | while IFS= read -r _j; do
+    readlink -f "$_j" 2>/dev/null || printf '%s\n' "$_j"
+  done | awk '!seen[$0]++' > "$P/javas"
+  # The test root as its real path too (paths found are real paths).
+  _rr=$ROOTFS
+  [ -n "$ROOTFS" ] && _rr=$(cd "$ROOTFS" 2>/dev/null && pwd -P)
+  _out=""
+  _n=0
+  while IFS= read -r _j; do
+    [ "$_n" -lt "$MAX_JAVA" ] && [ "$(date +%s)" -lt "$P_END" ] || break
+    _rel=${_j#"$_rr"}
+    _rel=${_rel#"$ROOTFS"}
+    case "$_rel" in /home/*|/root/*) continue ;; */bin/java) ;; *) continue ;; esac
+    _root=${_j%/bin/java}
+    # A JDK 8's own jre/bin/java is the same runtime as its bin/java.
+    case "$_root" in */jre) grep -qxF "${_root%/jre}/bin/java" "$P/javas" && continue ;; esac
+    _info=$(java_info "$_root" "$_j")
+    _owner=$(pkg_of "$_j")
+    _out="$_out${_out:+,}{\"version\":$(json_str "${_info%%"$TAB"*}" 80),\"vendor\":$(json_str "${_info#*"$TAB"}" 60),\"root\":$(json_str "${_rel%/bin/java}" 300),\"owner\":$(json_str "$_owner" 200)}"
+    _n=$((_n + 1))
+  done < "$P/javas"
+  printf '[%s]' "$_out"
+}
+
+# The hygiene facts (the inside of the JSON object on stdout).
+hygiene_check() {
+  _h=""
+  # H01: the newest file matching BACKUP_GLOB (its time only, never its name).
+  _bg=$(setting BACKUP_GLOB)
+  if [ -n "$_bg" ]; then
+    # shellcheck disable=SC2086
+    _new=$(ls -dt -- $_bg 2>/dev/null | head -n 5000 | while IFS= read -r _f; do
+      if [ -f "$_f" ]; then mtime "$_f"; break; fi
+    done)
+    _at=""
+    [ -n "$_new" ] && _at=$(awk -v t="$_new" "$AWK_LIB"'BEGIN { print iso(t) }')
+    _h="$_h,\"backup\":{\"lastAt\":\"$_at\",\"source\":\"BACKUP_GLOB\"}"
+  fi
+  # H03: what the SSH service actually uses.
+  _ssh=null
+  if have sshd && tm 10 sshd -T < /dev/null > "$P/sshd" 2>/dev/null; then
+    _ssh=$(awk '$1 == "permitrootlogin" && r == "" { r = $2 } $1 == "passwordauthentication" && p == "" { p = $2 }
+      END {
+        if (r == "without-password") r = "prohibit-password"
+        if (r ~ /^(yes|no|prohibit-password|forced-commands-only)$/ && (p == "yes" || p == "no")) printf "{\"permitRootLogin\":\"%s\",\"passwordAuthentication\":%s}", r, (p == "yes" ? "true" : "false")
+        else print "null"
+      }' "$P/sshd")
+  fi
+  _h="$_h,\"ssh\":$_ssh"
+  # H04: account names, only when Users And Access is on (they're staff account names too).
+  if access_on; then
+    _u0=null
+    _wh=null
+    if [ -r "$ETC/passwd" ]; then
+      _ign=$(setting ACCESS_IGNORE_USERS | tr -cs 'A-Za-z0-9_.@+$-' ' ')
+      _grp=/dev/null
+      [ -r "$ETC/group" ] && _grp="$ETC/group"
+      awk -F: -v max="$MAX_ACCOUNTS" -v ign=" $_ign " -v hg="$_grp" "$AWK_LIB"'
+        function add(n) { if (n != "" && safe(n, 64) && !index(ign, " " n " ") && !(n in got) && nw < max) { got[n] = 1; w = w (nw++ ? "," : "") "\"" n "\"" } }
+        phase == 1 { if ($3 ~ /^[0-9]+$/) { if ($3 + 0 == 0 && $1 != "root" && safe($1, 64) && !($1 in z) && nz < max) { z[$1] = 1; u = u (nz++ ? "," : "") "\"" $1 "\"" } pg[++np] = $1; gid[$1] = $4 } next }
+        phase == 2 { if ($1 == "wheel" || $1 == "sudo" || $1 == "admin") { m = split($4, ms, ","); for (k = 1; k <= m; k++) add(ms[k]); g[$3] = 1 } next }
+        END {
+          for (k = 1; k <= np; k++) if (gid[pg[k]] in g) add(pg[k])
+          print "[" u "]"
+          print (hg == "/dev/null") ? "null" : "[" w "]"
+        }' phase=1 "$ETC/passwd" phase=2 "$_grp" > "$P/acc" 2>/dev/null
+      _u0=$(sed -n 1p "$P/acc")
+      _wh=$(sed -n 2p "$P/acc")
+      [ -n "$_u0" ] || _u0=null
+      [ -n "$_wh" ] || _wh=null
+    fi
+    _h="$_h,\"uid0\":$_u0,\"wheel\":$_wh"
+  fi
+  # H12: fail2ban's service (absent when there's no such unit).
+  _f2b=null
+  if have systemctl; then
+    case "$(tm 5 systemctl show -p LoadState fail2ban.service < /dev/null 2>/dev/null)" in
+      LoadState=not-found) _f2b='"absent"' ;;
+      LoadState=?*)
+        if [ "$(tm 5 systemctl is-active fail2ban.service < /dev/null 2>/dev/null)" = active ]; then _f2b='"active"'; else _f2b='"inactive"'; fi ;;
+    esac
+  fi
+  _h="$_h,\"fail2ban\":$_f2b"
+  # H13: chrony's own view, else systemd's (synchronised, and its offset where it says).
+  _time=null
+  if have chronyc && tm 5 chronyc tracking < /dev/null > "$P/chrony" 2>/dev/null; then
+    _time=$(awk '
+      /^Leap status/ { s = $0; sub(/^[^:]*:[ \t]*/, "", s); y = (s == "Normal") ? "true" : "false" }
+      /^System time/ { s = $0; sub(/^[^:]*:[ \t]*/, "", s); split(s, w, " "); if (w[1] ~ /^[0-9]+([.][0-9]+)?$/ && w[2] == "seconds") o = sprintf("%.6f", (w[3] == "slow" ? -1 : 1) * w[1]) }
+      END { if (y != "" && o != "") printf "{\"synced\":%s,\"offsetSeconds\":%s}", y, o; else print "null" }' "$P/chrony")
+  elif have timedatectl; then
+    _sync=$(tm 5 timedatectl show -p NTPSynchronized --value < /dev/null 2>/dev/null)
+    [ -n "$_sync" ] || _sync=$(tm 5 timedatectl status < /dev/null 2>/dev/null | sed -n -e 's/^ *NTP synchronized: *//p' -e 's/^ *System clock synchronized: *//p' | head -n 1)
+    _off=$(tm 5 timedatectl timesync-status < /dev/null 2>/dev/null | awk '$1 == "Offset:" { v = $2; m = 1; if (v ~ /us$/) m = 0.000001; else if (v ~ /ms$/) m = 0.001; else if (v ~ /min$/) m = 60; sub(/[a-z]+$/, "", v); sub(/^[+]/, "", v); if (v ~ /^-?[0-9]+([.][0-9]+)?$/) printf "%.6f", v * m }')
+    case "$_sync" in
+      yes) [ -n "$_off" ] && _time="{\"synced\":true,\"offsetSeconds\":$_off}" ;;
+      no) _time="{\"synced\":false,\"offsetSeconds\":${_off:-0}}" ;;
+    esac
+  fi
+  _h="$_h,\"time\":$_time"
+  # H15: free space on the server's own disks (devices under /dev; no tmpfs, overlay, squashfs or network shares).
+  tm 10 df -P -l < /dev/null > "$P/df" 2>/dev/null
+  [ "$(wc -l < "$P/df" | tr -d ' ')" -gt 1 ] || tm 10 df -P < /dev/null > "$P/df" 2>/dev/null
+  _disks=$(tr -d '\000-\010\013-\037\177' < "$P/df" | awk -v max="$MAX_DISKS" "$AWK_JSON"'
+    NR == 1 || $1 !~ /^\/dev\// || $1 ~ /^\/dev\/loop/ || NF < 6 || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ { next }
+    {
+      m = $6; for (i = 7; i <= NF; i++) m = m " " $i
+      if ((m in seen) || n >= max) next
+      seen[m] = 1; t = $3 + $4
+      o = o sprintf("%s{\"mount\":%s,\"freePct\":%.1f,\"sizeGb\":%.1f}", (n++ ? "," : ""), js(m, 200), (t > 0 ? $4 * 100 / t : 0), $2 / 1048576)
+    }
+    END { if (NR > 1) print "[" o "]"; else print "null" }')
+  _h="$_h,\"disks\":${_disks:-null}"
+  printf '%s' "${_h#,}"
+}
+
+# The posture report (JSON) on stdout. Run in a subshell: its settings (UTC, C locale) stay in it.
+posture_report() {
+  TZ=UTC
+  LC_ALL=C
+  export TZ LC_ALL
+  set +f
+  P_START=$(date +%s)
+  P_END=$((P_START + POSTURE_SECONDS))
+  P_UID=$(id -u 2>/dev/null)
+  P="$TMP/posture"
+  rm -rf "$P"
+  mkdir -p "$P" || return 1
+  left() { [ "$(date +%s)" -lt "$P_END" ]; }
+
+  OSR_ID=""
+  OSR_VER=""
+  OSR_PLAT=""
+  if [ -r "$ETC/os-release" ]; then
+    OSR_ID=$(sed -n 's/^ID=//p' "$ETC/os-release" | head -n 1 | tr -d '"'"'")
+    OSR_VER=$(sed -n 's/^VERSION_ID=//p' "$ETC/os-release" | head -n 1 | tr -d '"'"'")
+    OSR_PLAT=$(sed -n 's/^PLATFORM_ID=//p' "$ETC/os-release" | head -n 1 | tr -d '"'"'")
+  fi
+  KREL=$(uname -r 2>/dev/null)
+
+  # Every installed package, with when it was installed (rpm), else from dpkg (no install times).
+  PKG=""
+  : > "$P/rows"
+  if have rpm && tm 60 rpm -qa --qf '%{NAME}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{INSTALLTIME}\n' < /dev/null 2>/dev/null |
+    tr -d '\000-\010\013-\037\177' | sort -t "$TAB" -k1,1 -k3,3 > "$P/rows" && [ -s "$P/rows" ]; then
+    PKG=rpm
+  elif have dpkg-query && tm 60 dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\t${Status}\n' < /dev/null 2>/dev/null |
+    tr -d '\000-\010\013-\037\177' | awk -F "$TAB" '$4 ~ / installed$/ { print $1 "\t\t" $2 "\t\t" $3 "\t0" }' | sort -t "$TAB" -k1,1 > "$P/rows" && [ -s "$P/rows" ]; then
+    PKG=dpkg
+  fi
+  if [ -n "$PKG" ]; then
+    { printf '{"manager":"%s","list":[' "$PKG"; awk -F "$TAB" -v max="$MAX_PACKAGES" "$AWK_JSON$AWK_PKGS" "$P/rows"; printf ']}'; } > "$P/packages"
+  else
+    printf 'null' > "$P/packages"
+  fi
+
+  # Installed kernels, oldest first; the newest installed one, and when anything was last installed.
+  : > "$P/kernels"
+  LASTP=""
+  if [ "$PKG" = rpm ]; then
+    awk -F "$TAB" '($1 == "kernel" || $1 == "kernel-core") && $3 != "" { print (($6 ~ /^[0-9]+$/) ? $6 : 0) "\t" $3 "-" $4 "." $5 }' "$P/rows" |
+      sort -t "$TAB" -k1,1n -k2,2 | awk -F "$TAB" '!seen[$2]++ { print $2 }' | tail -n "$MAX_KERNELS" > "$P/kernels"
+    LASTP=$(awk -F "$TAB" "$AWK_LIB"'$6 ~ /^[0-9]+$/ && $6 + 0 > t { t = $6 + 0 } END { if (t >= 946684800) print iso(t) }' "$P/rows")
+  elif [ "$PKG" = dpkg ]; then
+    awk -F "$TAB" '$1 ~ /^linux-image-/ { k = $1; sub(/^linux-image-(unsigned-)?/, "", k); if (k ~ /^[0-9]/) print k }' "$P/rows" > "$P/k0"
+    sort -V "$P/k0" > "$P/k1" 2>/dev/null || sort "$P/k0" > "$P/k1"
+    awk '!seen[$0]++' "$P/k1" | tail -n "$MAX_KERNELS" > "$P/kernels"
+  fi
+  NEWEST=$(tail -n 1 "$P/kernels")
+
+  # A reboot needed: dnf's needs-restarting (cache only), yum-utils' on older servers, else the running kernel against
+  # the newest installed one (only when the running one is among them).
+  REBOOT=null
+  RSRC=""
+  if left; then
+    _nr=""
+    if have dnf; then
+      tm 60 dnf -C --disableplugin=subscription-manager,product-id,amazon-id,rhnplugin,spacewalk needs-restarting -r < /dev/null > "$P/nr" 2>&1
+      _nr=$?
+    elif have yum && have needs-restarting; then
+      tm 60 needs-restarting -r < /dev/null > "$P/nr" 2>&1
+      _nr=$?
+    fi
+    if [ "$_nr" = 1 ] && grep -q "Reboot is required" "$P/nr"; then REBOOT=true; RSRC=needs-restarting
+    elif [ "$_nr" = 0 ] && grep -Eq "not (be )?necessary" "$P/nr"; then REBOOT=false; RSRC=needs-restarting
+    fi
+  fi
+  if [ "$REBOOT" = null ] && [ -n "$NEWEST" ] && [ -n "$KREL" ] && grep -qxF "$KREL" "$P/kernels"; then
+    RSRC=kernel
+    if [ "$KREL" = "$NEWEST" ]; then REBOOT=false; else REBOOT=true; fi
+  fi
+
+  # Updates the package manager's own cache already lists (-C: no repository is contacted), and how old that cache is.
+  printf 'null' > "$P/available"
+  if left && [ "$PKG" = rpm ]; then
+    _pm=""
+    if have dnf; then _pm=dnf; elif have yum; then _pm=yum; fi
+    if [ -n "$_pm" ]; then
+      tm 60 "$_pm" -C -q --disableplugin='*' check-update < /dev/null > "$P/cu" 2>/dev/null
+      _rc=$?
+      _new=""
+      for _r in $(find "$ROOTFS/var/cache/dnf" "$ROOTFS/var/cache/yum" -maxdepth 6 -type f -name repomd.xml 2>/dev/null | head -n 200); do
+        _m=$(mtime "$_r")
+        if [ -n "$_m" ] && { [ -z "$_new" ] || [ "$_m" -gt "$_new" ]; }; then _new=$_m; fi
+      done
+      if [ -n "$_new" ] && { [ "$_rc" = 0 ] || [ "$_rc" = 100 ]; }; then
+        _age=$(( ($(date +%s) - _new) / 86400 ))
+        [ "$_age" -ge 0 ] || _age=0
+        { printf '{"list":['; tr -d '\000-\010\013-\037\177' < "$P/cu" | awk -v max="$MAX_AVAILABLE" "$AWK_JSON$AWK_UPDATES"; printf '],"cacheAgeDays":%s}' "$_age"; } > "$P/available"
+      fi
+    fi
+  fi
+
+  # Enabled repository IDs (names only), from the folders yum.conf / dnf.conf name, else /etc/yum.repos.d.
+  set --
+  for _f in "$ETC/yum.conf" "$ETC/dnf/dnf.conf"; do [ -r "$_f" ] && set -- "$@" "$_f"; done
+  _dirs=""
+  [ $# -gt 0 ] && _dirs=$(awk -F= '{ k = $1; gsub(/[ \t]/, "", k) } k == "reposdir" { v = $2 } END { print v }' "$@" 2>/dev/null | tr ',' ' ')
+  [ -n "$_dirs" ] || _dirs=/etc/yum.repos.d
+  for _d in $_dirs; do
+    case "$_d" in /etc/*) _d="$ETC/${_d#/etc/}" ;; esac
+    for _f in "$_d"/*.repo; do [ -r "$_f" ] && set -- "$@" "$_f"; done
+  done
+  REPOS="[]"
+  [ $# -gt 0 ] && REPOS=$(awk "$AWK_REPOS" "$@" 2>/dev/null)
+  [ -n "$REPOS" ] || REPOS="[]"
+
+  # What listens (ss), and the TCP ones for the TLS check.
+  LISTEN=null
+  : > "$P/tcp"
+  if have ss; then
+    tm 10 ss -tulpnH < /dev/null > "$P/ss" 2>/dev/null || tm 10 ss -tulpn < /dev/null > "$P/ss" 2>/dev/null || : > "$P/ss"
+    if [ -s "$P/ss" ]; then
+      LISTEN="[$(tr -d '\000-\010\013-\037\177' < "$P/ss" | awk -v max="$MAX_LISTENERS" -v tcpfile="$P/tcp" "$AWK_JSON$AWK_SS")]"
+    fi
+  fi
+
+  HYGIENE=$(hygiene_check)
+
+  JAVA=null
+  if left; then JAVA=$(java_check); fi
+  TLS=null
+  if [ "$LISTEN" != null ] && have openssl && left; then TLS=$(tls_check); fi
+
+  printf '{"scriptVersion":"%s","platform":"linux","collectedAt":"%s"' "$SCRIPT_VERSION" "$(awk -v t="$P_START" "$AWK_LIB"'BEGIN { print iso(t) }')"
+  printf ',"linux":{"osRelease":{"id":%s,"versionId":%s,"platformId":%s}' "$(json_str "$OSR_ID" 40)" "$(json_str "$OSR_VER" 40)" "$(json_str "$OSR_PLAT" 60)"
+  printf ',"packages":'
+  cat "$P/packages"
+  printf ',"kernel":{"running":%s,"installed":%s}' "$(json_str "$KREL" 120)" "$(json_lines "$MAX_KERNELS" 120 < "$P/kernels")"
+  printf ',"rebootRequired":%s,"rebootSource":"%s","lastPatchedAt":"%s"' "$REBOOT" "$RSRC" "$LASTP"
+  printf ',"available":'
+  cat "$P/available"
+  printf ',"repos":%s}' "$REPOS"
+  printf ',"java":%s,"listeners":%s,"tls":%s,"hygiene":{%s}}\n' "$JAVA" "$LISTEN" "$TLS" "$HYGIENE"
+}
+
+if [ "$PRINT_POSTURE" = 1 ]; then
+  ( posture_report )
+  exit $?
+fi
+
 # ------------------------------------------------------------------ what the server is
 
 HOST=$(hostname 2>/dev/null || uname -n)
@@ -729,20 +1237,20 @@ fi
 URL=${URL%/}
 URL=${URL%/report}
 
-# The key goes to curl on stdin (-K -), so it never shows in the process list. send FILE PATH
+# The key goes to curl on stdin (-K -), so it never shows in the process list. send FILE PATH [SECONDS]
 send() {
   printf 'header = "Authorization: Bearer %s"\n' "$KEY" |
     curl -s -K - -H 'Content-Type: application/json' --data-binary "@$1" \
-      --connect-timeout 10 --max-time 30 -o "$TMP/response" -w '%{http_code}' "$URL/$2"
+      --connect-timeout 10 --max-time "${3:-30}" -o "$TMP/response" -w '%{http_code}' "$URL/$2"
 }
 
-# post FILE PATH, answer in CODE: up to three tries, 5 seconds apart, only when Prism couldn't be reached or answered 5xx
-# (never a refusal).
+# post FILE PATH [SECONDS], answer in CODE: up to three tries, 5 seconds apart, only when Prism couldn't be reached or
+# answered 5xx (never a refusal).
 post() {
   TRY=1
   while :; do
     rm -f "$TMP/response"
-    CODE=$(send "$1" "$2") || CODE="000"
+    CODE=$(send "$1" "$2" "${3:-30}") || CODE="000"
     case "$CODE" in
       000|5??) if [ "$TRY" -lt 3 ]; then TRY=$((TRY + 1)); sleep 5; continue; fi ;;
     esac
@@ -753,6 +1261,7 @@ post() {
 post "$TMP/report.json" report
 FACTS_CODE=$CODE
 FACTS_ERR=""
+cp "$TMP/response" "$TMP/facts-response" 2>/dev/null || : > "$TMP/facts-response"
 case "$CODE" in
   200) ;;
   # Another report from this server landed less than a minute ago (a restart and the daily run together): nothing to
@@ -763,6 +1272,38 @@ case "$CODE" in
   401) FACTS_ERR="Prism refused the key (401): it may have been replaced or the server retired. Get a new key from Connect Tel Hub → Infra." ;;
   *) FACTS_ERR="Prism answered $CODE: $(head -c 300 "$TMP/response" 2>/dev/null)" ;;
 esac
+
+# The posture report, after the facts and only when Prism's answer says one is due (or --posture): its own address, 1 MB
+# limit and minute, so nothing in it can stop the facts, already sent. Not tried when Prism couldn't be reached or refused
+# the key. A Prism from before it answers 404: a warning, not a failure.
+POSTURE_ERR=""
+POSTURE_WARN=""
+if [ "$FACTS_CODE" != 000 ] && [ "$FACTS_CODE" != 401 ] &&
+  { [ "$POSTURE_NOW" = 1 ] || grep -Eq '"postureDue"[[:space:]]*:[[:space:]]*true' "$TMP/facts-response" 2>/dev/null; }; then
+  if ! posture_on; then
+    [ "$POSTURE_NOW" = 1 ] && POSTURE_WARN="POSTURE_ENABLED=0 in $CONF, so the posture report wasn't sent"
+  else
+    ( posture_report ) > "$TMP/posture.json" 2>/dev/null
+    SIZE=$(wc -c < "$TMP/posture.json" | tr -d ' ')
+    if ! grep -q '^{"scriptVersion"' "$TMP/posture.json"; then
+      POSTURE_ERR="the posture report couldn't be collected on this server; run --print-posture to see why"
+    elif [ "$SIZE" -gt 1048576 ]; then
+      POSTURE_ERR="the posture report is over 1 MB ($SIZE bytes), so it wasn't sent"
+    else
+      post "$TMP/posture.json" posture 90
+      case "$CODE" in
+        200) ;;
+        429) grep -q "One report a minute" "$TMP/response" 2>/dev/null ||
+          POSTURE_ERR="Prism is busy (429); the posture report wasn't saved. It'll be sent when Prism next asks for it." ;;
+        404) POSTURE_WARN="warning: this Prism doesn't take the posture report yet (404); update Prism. The facts were sent." ;;
+        413) POSTURE_ERR="Prism said the posture report is too large (413); it wasn't saved" ;;
+        000) POSTURE_ERR="couldn't reach Prism ($URL) for the posture report" ;;
+        401) POSTURE_ERR="Prism refused the key (401) for the posture report" ;;
+        *) POSTURE_ERR="Prism answered $CODE to the posture report: $(head -c 300 "$TMP/response" 2>/dev/null)" ;;
+      esac
+    fi
+  fi
+fi
 
 # Users And Access, after the facts and only when it's on: its own address, size limit and minute, so nothing in it can
 # stop the facts. Not tried when Prism couldn't be reached or refused the key.
@@ -788,7 +1329,9 @@ if access_on && [ "$FACTS_CODE" != 000 ] && [ "$FACTS_CODE" != 401 ]; then
   fi
 fi
 
+if [ -n "$POSTURE_WARN" ]; then echo "prism-infra-report: $POSTURE_WARN" >&2; fi
+if [ -n "$POSTURE_ERR" ]; then echo "prism-infra-report: $POSTURE_ERR" >&2; fi
 if [ -n "$ACCESS_ERR" ]; then echo "prism-infra-report: $ACCESS_ERR" >&2; fi
 if [ -n "$FACTS_ERR" ]; then fail "$FACTS_ERR"; fi
-if [ -n "$ACCESS_ERR" ]; then exit 1; fi
+if [ -n "$POSTURE_ERR" ] || [ -n "$ACCESS_ERR" ]; then exit 1; fi
 exit 0

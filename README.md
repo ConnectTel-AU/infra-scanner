@@ -41,6 +41,33 @@ Update Prism before turning it on: an older Prism answers 404 and the script say
 - `sudo -l -U` writes one line per account to the server's own auth log each run.
 - Mitel Standard Linux hasn't been tried with it: the SSH settings come from `sshd -T`, never e-smith's own settings.
 
+## Patch And Security (The Posture Report)
+
+From 2.0.0 the script also sends a third report, the posture report, so Prism can tell whether the server is patched and whether it's a security risk (`docs/connecttel-hub-infra.md` → Patch And Security).
+It goes to `<report address>posture` after the facts and before Users And Access, with the same key, when Prism's answer to the facts says one is due (about once a day), or straight away with `--posture`.
+Prism decides when it's due, so the script keeps nothing on the server between runs.
+`POSTURE_ENABLED=0` in `/etc/prism-infra.conf` turns it off.
+`--print-posture` prints it and sends nothing; it needs no settings.
+
+- **It sends**: every installed package (name, epoch, version, release, architecture and when it was installed, from `rpm`, else `dpkg` without install times; at most 6,000); the running kernel and every installed kernel; whether a reboot is needed (`dnf -C needs-restarting -r`, `needs-restarting -r` from yum-utils on servers without dnf, else the running kernel against the newest installed one); when anything was last installed; the updates the package manager's own cache already lists (`dnf -C check-update`, or `yum -C`) and how old that cache is; the names of the enabled repositories; every Java runtime under `/usr/lib/jvm`, `/usr/java`, `/opt` and `/usr/local` (its version, vendor, folder and owning package); what listens (`ss -tulpn`: protocol, port, address and process name); each TLS port's certificate (subject, issuer, expiry, self-signed) and the protocol versions it accepts; and the hygiene facts: SSH root and password logins (`sshd -T`), fail2ban's service, time sync (`chronyc tracking`, else `timedatectl`), free space on the server's own disks, and the newest backup's time when `BACKUP_GLOB` is set.
+- **Only with `ACCESS_ENABLED=1`**: the names of accounts with UID 0 other than root, and of members of `wheel`, `sudo` and `admin`, as they're staff account names (Users And Access's own switch).
+- **It never sends** a file's name or contents, a backup's name, a repository's address, a time server's or certificate's address, a password, a key or a log line.
+- **It only reads**: `dnf` and `yum` only ever run with `-C` (their own cache), so no repository is contacted and nothing is installed, updated, refreshed or cleaned; the only address it talks to is Prism's.
+  On a server whose cache is empty, the available updates are left out (null) rather than fetched.
+- **TLS** is asked of the server itself (127.0.0.1, or the address a service is bound to) with `openssl s_client`, once for each protocol version; TLS 1.0 and 1.1 are tried without the system's crypto policy (Rocky's own refuses them before they're sent).
+  Ports of services that don't speak TLS straight away (SSH, PPTP, SMTP, DNS, MySQL, PostgreSQL, Samba) aren't knocked on, so their logs stay quiet.
+  A version this server's `openssl` can't try is named in that port's `error`.
+- **Java** runtimes are read from their `release` file; a runtime without one is run (`java -version`) only when it and its folders belong to root (or whoever runs the script) and nobody else can write to them, so a program planted in `/opt` can't run as root; otherwise its version is left blank.
+  Runtimes under `/home` and `/root` are never looked at.
+- **Run it as root** for the full picture: as another user, `sshd -T`, process names and some caches can't be read, and those parts are left out, never guessed.
+- **Time**: each step is time-limited (where `timeout` exists) and the report stops starting new steps after 4 minutes; Java and then TLS come last, so a slow server sends them as null.
+  TLS gets at most 90 seconds and 40 ports.
+- **`BACKUP_GLOB`** (optional): where this server's backups are, for example `BACKUP_GLOB=/var/lib/backup/*.tgz` (several patterns separated by spaces).
+  Only the newest matching file's time is sent, never its name; with nothing matching it says so (no backup found).
+  Mitel Standard Linux's backup location hasn't been confirmed yet.
+- Ubuntu and Debian are best effort: packages and kernels from `dpkg`, no install times, no available updates.
+- It has its own 1 MB limit and its own one-a-minute rule, so it can never stop the facts report, which has already been sent.
+
 ## Install
 
 You need the server's ID in Prism and a key for it: **Connect Tel Hub → Infra → the server → New Key**.
@@ -76,6 +103,8 @@ PRISM_INFRA_KEY=ivk_<the key Prism showed once>
 # EXTRA_RPM_PATTERNS=mitel-*
 # ACCESS_ENABLED=1                  (Users And Access; off unless set to 1)
 # ACCESS_IGNORE_USERS=backup
+# POSTURE_ENABLED=0                 (the posture report; on unless set to 0)
+# BACKUP_GLOB=/var/lib/backup/*.tgz
 EOF
 sudo chmod 600 /etc/prism-infra.conf
 ```
@@ -85,7 +114,8 @@ sudo chmod 600 /etc/prism-infra.conf
 The server should show as **Fresh** in Prism straight away.
 
 ```sh
-sudo /usr/local/sbin/prism-infra-report --print   # what it would send
+sudo /usr/local/sbin/prism-infra-report --print           # what it would send
+sudo /usr/local/sbin/prism-infra-report --print-posture   # the posture report it would send
 sudo /usr/local/sbin/prism-infra-report && echo sent
 ```
 
@@ -165,6 +195,18 @@ It was tried on Windows Server 2019 Standard (PowerShell 5.1), as an ordinary ac
   It never sends passwords, keys, tokens, users, paths, files or logs, and Prism refuses a whole report that has any.
 - Users And Access isn't in the Windows script yet.
 
+### The Windows Posture Report
+
+From 2.0.0 the Windows script sends the posture report too, on the same terms as the Linux script (Patch And Security above): after the facts, when Prism says it's due or with `-Posture`, off with `POSTURE_ENABLED=0`, and `-PrintPosture` prints it without sending.
+
+- **It sends**: the build with its update number (10.0.17763.9625) and the product name; installed updates (`Get-HotFix`, newest first) and when the newest went in; pending updates from **Windows Update's own search** (`IsInstalled=0 and IsHidden=0`: KB, title, classification and severity), the three reboot-pending signals (CBS, Windows Update, pending file renames); installed programs (name, version, publisher); each SQL Server instance's build, level, update level and edition (`SERVERPROPERTY`, signed in as the server itself, else the registry's patch level); every Java runtime under Program Files, Program Files (x86) and ProgramData (its version, vendor, folder and owning program); what listens (`Get-NetTCPConnection` and `Get-NetUDPEndpoint` with process names); each TLS port's certificate and accepted protocols; and the hygiene facts: Defender's real-time protection and signature age, each firewall profile, SMBv1, RDP and Network Level Authentication, time sync (`w32tm`), free space on each local disk, and each SQL Server instance's newest backup (msdb).
+- **Only with `ACCESS_ENABLED=1`** in the settings file: the local Administrators' names.
+- **Windows Update is searched, never used to download or install**: the search runs in its own background job and is stopped after 3 minutes; a server pointed at WSUS searches WSUS.
+  It's the script's only contact with anything but Prism.
+- A `java.exe` without a `release` file is run (`-version`) only when it and its folders belong to SYSTEM, Administrators or TrustedInstaller and no ordinary user can change them (ProgramData's folders usually let users add files, so those are read from the program's file version instead); `C:\Users` is never looked at.
+- **Run it as SYSTEM** (the scheduled task in step 4 does) for the full picture: SMBv1, Defender, SQL Server and some process names need more rights than an ordinary account, and what can't be read is left out.
+- The whole report takes about three minutes at most, as the Windows Update search runs while the rest is collected.
+
 ### 1. Get The Script
 
 The Windows files are published with the Linux script, to the same public repository, each with a checksum file (the run's summary in Actions → Publish Infra Script prints their pinned addresses and checksums).
@@ -198,6 +240,8 @@ PRISM_INFRA_URL=https://<report address from Prism>.lambda-url.ap-southeast-2.on
 PRISM_INFRA_KEY=ivk_<the key Prism showed once>
 # PRISM_INFRA_SSH_HOST=server.example.net
 # EXTRA_SOFTWARE_PATTERNS=Mitel* Veeam*
+# POSTURE_ENABLED=0
+# ACCESS_ENABLED=1
 '@ | Set-Content -Path C:\ProgramData\PrismInfra\prism-infra.conf -Encoding ASCII
 ```
 
@@ -208,6 +252,7 @@ Nothing here changes the server.
 
 ```powershell
 C:\ProgramData\PrismInfra\prism-infra-report.bat -Print
+C:\ProgramData\PrismInfra\prism-infra-report.bat -PrintPosture
 C:\ProgramData\PrismInfra\prism-infra-report.bat; "exit code: $LASTEXITCODE"
 ```
 
@@ -269,6 +314,8 @@ It's quiet when it works, and otherwise prints one line to stderr and exits non-
 - `Prism answered 413`: the report is over 100 KB; narrow `EXTRA_RPM_PATTERNS`.
 - `Prism is busy (429)`: AWS turned the request away; the next run sends it again.
 - `couldn't reach Prism`: no outbound HTTPS, or a proxy is needed.
+- `… the posture report …`: the facts were still sent.
+  `warning: this Prism doesn't take the posture report yet (404)` means Prism hasn't been updated for it (the run still counts as worked); `413` means it's over 1 MB; a `400` gives the reason (run `--print-posture`).
 - `… Users And Access …`: only with `ACCESS_ENABLED=1`; the facts were still sent.
   A `404` means Prism hasn't been updated for it yet; a `400` gives the reason (run `--print-access`); over 100 KB, leave accounts out with `ACCESS_IGNORE_USERS`.
 
@@ -278,6 +325,9 @@ A second report within a minute (a restart close to the hourly run) is skipped b
 
 ## Versions
 
+- **2.0.0** (21 Dec 2026): the posture report (Patch And Security, above), `--print-posture` and `--posture` (`-PrintPosture` and `-Posture` on Windows), and the settings `POSTURE_ENABLED` and `BACKUP_GLOB`; the Windows script goes from 1.0.0 to 2.0.0 to match.
+  The facts report is exactly 1.2.0's apart from `scriptVersion` (`tests/infra/collect-send.test.mjs` checks it byte for byte).
+  **Update Prism before the servers**: a Prism from before it never asks for the posture report, and answers 404 to `--posture`, which the script reports as a warning.
 - **1.2.0** (12 Dec 2026): Users And Access, off unless `ACCESS_ENABLED=1` (above), and `--print-access`.
   With it off, the facts report is exactly 1.1.0's apart from `scriptVersion`, and nothing new runs, so it can go on any server before Prism is updated.
   Checked on macOS (sh and dash), and as root in Rocky Linux 8, Ubuntu 24.04 (dash, mawk) and Amazon Linux 2023 containers with real accounts, `/etc/shadow`, `sudo`, `sshd -T` and `wtmp` and `btmp` records; not on Mitel Standard Linux.
