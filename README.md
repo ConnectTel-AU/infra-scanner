@@ -91,6 +91,14 @@ Never pipe it into a shell (`wget … | sh`) and never use a branch address: the
 To update a server later, run the same two commands with the newer commit and checksum, then `--print` to check.
 Or copy the file from a checkout with `scp`, which needs nothing public.
 
+### Updating From Prism (2.1.0)
+
+From 2.1.0 the script can update itself when someone presses **Update Script** (or **Update All Scripts**) in Prism (`docs/connecttel-hub-infra.md` → Update Script).
+It's off unless the server's settings name this public copy: `PRISM_INFRA_UPDATE_REPO=<owner>/<repo>`.
+On its next hourly run it fetches that version's tag from `raw.githubusercontent.com`, checks the sha256 Prism sends and the file's syntax, and only then replaces itself; any problem is a warning, and it tries again next run.
+It never downgrades and never takes an address from Prism.
+A server on an older script is updated by hand once, as above.
+
 ### 2. Write Its Settings
 
 Readable only by root; the file is read as text, never run, and the script warns if anyone else can read it.
@@ -105,6 +113,7 @@ PRISM_INFRA_KEY=ivk_<the key Prism showed once>
 # ACCESS_IGNORE_USERS=backup
 # POSTURE_ENABLED=0                 (the posture report; on unless set to 0)
 # BACKUP_GLOB=/var/lib/backup/*.tgz
+# PRISM_INFRA_UPDATE_REPO=<owner>/<repo>   (Update Script from Prism; off unless set)
 EOF
 sudo chmod 600 /etc/prism-infra.conf
 ```
@@ -226,6 +235,7 @@ Compare each hash with the run summary's `ps1 sha256` and `bat sha256` (case doe
 A file fetched with `Invoke-WebRequest` isn't marked as downloaded, so it runs without a prompt; if you copied it from a share instead, run `Unblock-File` on both first.
 Or copy the two files from a checkout with `scp` or a share, which needs nothing public.
 To update a server later, run the same commands with the newer commit and checksums, then `-Print` to check.
+From 2.1.0, add `PRISM_INFRA_UPDATE_REPO=<owner>/<repo>` to the settings file and later versions come from **Update Script** in Prism instead (Updating From Prism, above); the folder must stay locked to SYSTEM and Administrators, or the script won't replace itself.
 
 ### 2. Write Its Settings
 

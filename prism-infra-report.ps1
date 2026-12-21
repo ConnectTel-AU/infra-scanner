@@ -29,6 +29,14 @@
 #                            (default "Mitel*"), e.g. "Mitel* Apache* Veeam*"
 #   POSTURE_ENABLED          optional: 0 never sends the posture report (it's on otherwise)
 #   ACCESS_ENABLED           optional: 1 puts the local Administrators' names in the posture report
+#   PRISM_INFRA_UPDATE_REPO  optional: owner/repo of the public copy of this script. Set, the script updates itself when
+#                            someone presses Update Script in Prism (2.1.0); unset, it never does
+#
+# Update Script (2.1.0): when Prism's answer to the facts offers a newer version ("update": version and sha256), and
+# PRISM_INFRA_UPDATE_REPO is set, the script fetches that version's tag from the public copy on raw.githubusercontent.com
+# (the repository named in this server's own settings, never an address from Prism), checks its sha256 against Prism's,
+# its version line and that PowerShell can parse it, and only then writes it over itself (the file keeps its own
+# permissions). It never downgrades, never runs the new file in this run, and changes nothing else.
 #
 # Usage: prism-infra-report.ps1 [-Print] [-PrintPosture] [-Posture] [-Config FILE] [-Version]
 #   -Print         print the report (JSON) instead of sending it; needs no settings and sends nothing
@@ -45,7 +53,7 @@ param(
   [switch]$Version
 )
 
-$ScriptVersion = "2.0.0"
+$ScriptVersion = "2.1.0"
 if ($Version) { Write-Output $ScriptVersion; exit 0 }
 
 $ErrorActionPreference = "Stop"
@@ -933,6 +941,90 @@ if ($facts.code -ne 0 -and $facts.code -ne 401 -and ($Posture -or $facts.body -m
   }
 }
 
+# ------------------------------------------------------------------ Update Script (2.1.0)
+
+# Whether dotted version $A is newer than $B (part by part, so 2.10.0 is newer than 2.9.0).
+function Test-Newer([string]$A, [string]$B) {
+  $x = $A.Split(".")
+  $y = $B.Split(".")
+  $n = [Math]::Max($x.Count, $y.Count)
+  for ($i = 0; $i -lt $n; $i++) {
+    $p = 0
+    $q = 0
+    if ($i -lt $x.Count) { $p = [int]$x[$i] }
+    if ($i -lt $y.Count) { $q = [int]$y[$i] }
+    if ($p -gt $q) { return $true }
+    if ($p -lt $q) { return $false }
+  }
+  return $false
+}
+
+# Whether ordinary users (Everyone, Users, Authenticated Users) may change a file or folder.
+function Test-OpenToChange([string]$Path) {
+  try {
+    $write = [Security.AccessControl.FileSystemRights]::WriteData -bor [Security.AccessControl.FileSystemRights]::AppendData
+    $open = @((Get-Acl -LiteralPath $Path).Access | Where-Object {
+        $_.AccessControlType -eq "Allow" -and
+        $_.IdentityReference.Value -match "^(Everyone|BUILTIN\\Users|NT AUTHORITY\\Authenticated Users)$" -and
+        ($_.FileSystemRights -band $write)
+      })
+    return ($open.Count -gt 0)
+  } catch { return $true }
+}
+
+# Updates this script when Prism's answer offers a newer version. Returns why it didn't, or "" (updated, or nothing newer).
+function Invoke-SelfUpdate([string]$Answer) {
+  if ($Answer -notmatch '"update"\s*:\s*\{([^{}]*)\}') { return "" }
+  $obj = $Matches[1]
+  $ver = ""
+  $want = ""
+  if ($obj -match '"version"\s*:\s*"([^"]*)"') { $ver = $Matches[1] }
+  if ($obj -match '"sha256"\s*:\s*"([^"]*)"') { $want = $Matches[1] }
+  if ($ver -notmatch '^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$') { return "Update Script: Prism's offer has no version this script can read; not updated" }
+  if ($want -cnotmatch '^[0-9a-f]{64}$') { return "Update Script: Prism's offer has no checksum; not updated" }
+  if (-not (Test-Newer $ver $ScriptVersion)) { return "" }
+  $repo = Get-Setting "PRISM_INFRA_UPDATE_REPO"
+  if (-not $repo) { return "Update Script: Prism offers $ver, but PRISM_INFRA_UPDATE_REPO isn't set in $Config, so this server only updates by hand" }
+  if ($repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { return "Update Script: PRISM_INFRA_UPDATE_REPO must look like owner/repo; not updated" }
+  # Where it comes from: GitHub's raw files over HTTPS. The script's own tests may point it at this computer only.
+  $base = "https://raw.githubusercontent.com"
+  $testBase = Get-Setting "PRISM_INFRA_UPDATE_BASE"
+  if ($testBase) {
+    if ($testBase -notmatch '^http://127\.0\.0\.1:[0-9]{1,5}$') { return "Update Script: PRISM_INFRA_UPDATE_BASE is only for the script's own tests; not updated" }
+    $base = $testBase
+  }
+  $self = $PSCommandPath
+  if (-not $self -or -not (Test-Path -LiteralPath $self -PathType Leaf)) { return "Update Script: can't find this script's own file; not updated" }
+  $dir = Split-Path -Parent $self
+  if ((Test-OpenToChange $self) -or (Test-OpenToChange $dir)) { return "Update Script: $self or its folder can be changed by ordinary users; not updated" }
+  $tmp = Join-Path $dir (".prism-infra-report." + [Guid]::NewGuid().ToString("N") + ".tmp")
+  try {
+    # No redirects, at most 2 MB, within 60 seconds.
+    Invoke-WebRequest -Uri "$base/$repo/v$ver/prism-infra-report.ps1" -UseBasicParsing -OutFile $tmp -TimeoutSec 60 -MaximumRedirection 0 | Out-Null
+    if ((Get-Item -LiteralPath $tmp).Length -gt 2097152) { return "Update Script: $ver from $repo is over 2 MB; not updated" }
+    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $tmp).Hash.ToLowerInvariant()
+    if ($got -ne $want) { return "Update Script: $ver from $repo doesn't match Prism's checksum; not updated" }
+    $errors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($tmp, [ref]$null, [ref]$errors)
+    $line = '$ScriptVersion = "' + $ver + '"'
+    $named = @(Get-Content -LiteralPath $tmp | Where-Object { $_ -ceq $line }).Count -gt 0
+    if (($errors -and $errors.Count -gt 0) -or -not $named) { return "Update Script: $ver isn't a whole script for that version; not updated" }
+    # Written over the old file, so it keeps its own permissions; quiet when it works.
+    [IO.File]::Copy($tmp, $self, $true)
+    return ""
+  } catch {
+    return "Update Script: couldn't fetch or put $ver in place ($($_.Exception.Message)); trying again next run"
+  } finally {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+  }
+}
+
+# Last of all: only when Prism's answer to the facts offers a newer version. Any problem is a warning: the reports are
+# already sent, and the next hourly run tries again.
+$updateWarn = ""
+if ([int]$facts.code -eq 200 -and $facts.body -match '"update"') { $updateWarn = Invoke-SelfUpdate ([string]$facts.body) }
+
+if ($updateWarn) { [Console]::Error.WriteLine("prism-infra-report: $updateWarn") }
 if ($postureWarn) { [Console]::Error.WriteLine("prism-infra-report: $postureWarn") }
 if ($postureErr) { [Console]::Error.WriteLine("prism-infra-report: $postureErr") }
 if ($factsErr) { Fail $factsErr }

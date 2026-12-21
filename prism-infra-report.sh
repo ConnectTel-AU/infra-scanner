@@ -34,6 +34,15 @@
 #   POSTURE_ENABLED        optional: 0 never sends the posture report (it's on otherwise)
 #   BACKUP_GLOB            optional: where this server's backups are, e.g. "/var/backups/*.tgz"; the newest match's time
 #                          (never its name) goes in the posture report
+#   PRISM_INFRA_UPDATE_REPO optional: owner/repo of the public copy of this script. Set, the script updates itself when
+#                          someone presses Update Script in Prism (2.1.0); unset, it never does
+#
+# Update Script (2.1.0): when Prism's answer to the facts offers a newer version ("update": version and sha256), and
+# PRISM_INFRA_UPDATE_REPO is set, the script fetches that version's tag from the public copy on raw.githubusercontent.com
+# (the repository named in this server's own settings, never an address from Prism), checks its sha256 against Prism's
+# and its syntax, and only then puts it in place of itself, owned and moded as before. It never downgrades, never runs
+# the new file in this run, and changes nothing else. Prism alone can't choose the code: it can only offer a version
+# already published to the public copy, whose checksum must match the one built from Prism's own repository.
 #
 # Usage: prism-infra-report.sh [--print] [--print-access] [--print-posture] [--posture] [--config FILE]
 #   --print          print the report (JSON) instead of sending it, and Users And Access on a second line when
@@ -43,7 +52,7 @@
 #   --posture        send the posture report on this run, whether or not Prism says it's due
 # Quiet when it works; a message on stderr and a non-zero exit when it doesn't.
 
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 CONF="/etc/prism-infra.conf"
 PRINT=0
 PRINT_ACCESS=0
@@ -1213,6 +1222,78 @@ if [ "$PRINT" = 1 ]; then
   exit 0
 fi
 
+# ------------------------------------------------------------------ Update Script (2.1.0)
+
+# 0 when dotted version $1 is newer than $2 (numbers compared part by part; 2.10.0 is newer than 2.9.0).
+version_newer() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    n = split(a, x, "."); m = split(b, y, "."); k = (n > m) ? n : m
+    for (i = 1; i <= k; i++) { p = x[i] + 0; q = y[i] + 0; if (p > q) exit 0; if (p < q) exit 1 }
+    exit 1 }'
+}
+
+# The sha256 of a file, in lower case, or nothing.
+sha256_of() {
+  if have sha256sum; then sha256sum "$1" | cut -d' ' -f1
+  elif have openssl; then openssl dgst -sha256 -r "$1" | cut -d' ' -f1
+  fi
+}
+
+# self_update ANSWER_FILE: prints why when it doesn't update (stdout, one line); prints nothing when it did, or when the
+# offer isn't for a newer version.
+self_update() {
+  _ans=$(tr -d '\n\r' < "$1")
+  _obj=$(printf '%s' "$_ans" | sed -n 's/.*"update"[[:space:]]*:[[:space:]]*{\([^{}]*\)}.*/\1/p')
+  _ver=$(printf '%s' "$_obj" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  _want=$(printf '%s' "$_obj" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  printf '%s' "$_ver" | grep -Eq '^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$' || { echo "Update Script: Prism's offer has no version this script can read; not updated"; return 1; }
+  printf '%s' "$_want" | grep -Eq '^[0-9a-f]{64}$' || { echo "Update Script: Prism's offer has no checksum; not updated"; return 1; }
+  version_newer "$_ver" "$SCRIPT_VERSION" || return 0
+  _repo=$(setting PRISM_INFRA_UPDATE_REPO)
+  if [ -z "$_repo" ]; then
+    echo "Update Script: Prism offers $_ver, but PRISM_INFRA_UPDATE_REPO isn't set in $CONF, so this server only updates by hand"
+    return 1
+  fi
+  printf '%s' "$_repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || { echo "Update Script: PRISM_INFRA_UPDATE_REPO must look like owner/repo; not updated"; return 1; }
+  # Where it comes from: GitHub's raw files over HTTPS. The script's own tests may point it at this computer only.
+  _base="https://raw.githubusercontent.com"
+  _proto="=https"
+  _test_base=$(setting PRISM_INFRA_UPDATE_BASE)
+  case "$_test_base" in
+    "") ;;
+    http://127.0.0.1:*)
+      printf '%s' "$_test_base" | grep -Eq '^http://127\.0\.0\.1:[0-9]{1,5}$' || { echo "Update Script: PRISM_INFRA_UPDATE_BASE isn't this computer; not updated"; return 1; }
+      _base=$_test_base
+      _proto="=http" ;;
+    *) echo "Update Script: PRISM_INFRA_UPDATE_BASE is only for the script's own tests; not updated"; return 1 ;;
+  esac
+  # Itself: run by its full path, a plain file (not a link) owned by whoever runs it, in a folder nobody else can change.
+  _self=$0
+  case "$_self" in /*) ;; *) echo "Update Script: run by a relative path ($_self), so it can't find itself; not updated"; return 1 ;; esac
+  if [ ! -f "$_self" ] || [ -L "$_self" ]; then echo "Update Script: $_self isn't a plain file; not updated"; return 1; fi
+  _dir=$(dirname "$_self")
+  _me=$(id -u)
+  _dir_owner=$(stat -c %u "$_dir" 2>/dev/null)
+  if [ "$(stat -c %u "$_self" 2>/dev/null)" != "$_me" ] || { [ "$_dir_owner" != "$_me" ] && [ "$_dir_owner" != 0 ]; }; then
+    echo "Update Script: $_self or its folder isn't owned by the account running it; not updated"
+    return 1
+  fi
+  if [ -n "$(find "$_self" "$_dir" -maxdepth 0 -perm -002 2>/dev/null)" ]; then echo "Update Script: $_self or its folder can be changed by anyone; not updated"; return 1; fi
+  if [ -n "$(find "$_self" -maxdepth 0 -perm -020 2>/dev/null)" ]; then echo "Update Script: $_self can be changed by its group; not updated"; return 1; fi
+  _mode=$(stat -c %a "$_self" 2>/dev/null) || _mode=755
+  _new=$(mktemp "$_dir/.prism-infra-report.XXXXXX") || { echo "Update Script: couldn't make a file beside $_self; not updated"; return 1; }
+  # No redirects (no -L), HTTPS only (plain HTTP only to this computer, for the tests), at most 2 MB, within 60 seconds.
+  _code=$(curl -s --proto "$_proto" --max-filesize 2097152 --connect-timeout 10 --max-time 60 -o "$_new" -w '%{http_code}' \
+    "$_base/$_repo/v$_ver/prism-infra-report.sh") || _code=000
+  if [ "$_code" != 200 ]; then rm -f "$_new"; echo "Update Script: couldn't fetch $_ver from $_repo ($_code); trying again next run"; return 1; fi
+  _got=$(sha256_of "$_new")
+  if [ -z "$_got" ] || [ "$_got" != "$_want" ]; then rm -f "$_new"; echo "Update Script: $_ver from $_repo doesn't match Prism's checksum; not updated"; return 1; fi
+  if ! sh -n "$_new" 2>/dev/null || ! grep -qx "SCRIPT_VERSION=\"$_ver\"" "$_new"; then rm -f "$_new"; echo "Update Script: $_ver isn't a whole script for that version; not updated"; return 1; fi
+  chmod "$_mode" "$_new" && mv -f "$_new" "$_self" || { rm -f "$_new"; echo "Update Script: couldn't put $_ver in place of $_self; not updated"; return 1; }
+  # Quiet when it works: Prism sees the new version on the next run.
+  return 0
+}
+
 # ------------------------------------------------------------------ send it
 
 have curl || fail "curl isn't installed"
@@ -1329,6 +1410,14 @@ if access_on && [ "$FACTS_CODE" != 000 ] && [ "$FACTS_CODE" != 401 ]; then
   fi
 fi
 
+# Update Script, last of all: only when Prism's answer to the facts offers a newer version and this server's settings name
+# the public copy. Any problem is a warning: the reports are already sent, and the next hourly run tries again.
+UPDATE_WARN=""
+if [ "$FACTS_CODE" = 200 ] && grep -q '"update"' "$TMP/facts-response" 2>/dev/null; then
+  UPDATE_WARN=$(self_update "$TMP/facts-response" 2>&1) || :
+fi
+
+if [ -n "$UPDATE_WARN" ]; then echo "prism-infra-report: $UPDATE_WARN" >&2; fi
 if [ -n "$POSTURE_WARN" ]; then echo "prism-infra-report: $POSTURE_WARN" >&2; fi
 if [ -n "$POSTURE_ERR" ]; then echo "prism-infra-report: $POSTURE_ERR" >&2; fi
 if [ -n "$ACCESS_ERR" ]; then echo "prism-infra-report: $ACCESS_ERR" >&2; fi
