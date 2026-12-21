@@ -70,6 +70,9 @@ Prism decides when it's due, so the script keeps nothing on the server between r
 
 ## Install
 
+The quickest way is **Install Link** in Prism (Infra → the server → ⋯ → Install Link, also offered after Add Server): one command on the server does all the steps below, with the server's own key (`docs/connecttel-hub-infra.md` → Install Link).
+The steps below are the same thing by hand.
+
 You need the server's ID in Prism and a key for it: **Connect Tel Hub → Infra → the server → New Key**.
 The key is shown once; Prism keeps only its hash.
 Prism also shows the report address for the settings file below.
